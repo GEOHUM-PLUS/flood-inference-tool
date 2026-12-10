@@ -16,6 +16,8 @@ from src.stac import (
     search_sentinel_2_l1c, download_sentinel_2_l1c_window,
     search_sentinel_1, download_sentinel_1_window,
     search_sentinel_1_grd, download_sentinel_1_grd_window,
+    georeference_sentinel_1_grd_preview, render_sentinel_1_rtc_preview,
+    render_sentinel_2_preview,
     group_items_by_date,
 )
 
@@ -34,8 +36,12 @@ STAC_DATA_TYPES = {
         'show_cloud_cover': True,
         'default_level': 'L2A',
         'levels': {
-            'L2A': {'search': search_sentinel_2, 'download': download_sentinel_2_window},
-            'L1C': {'search': search_sentinel_2_l1c, 'download': download_sentinel_2_l1c_window},
+            # recent items of either level have no small preview image, so it's
+            # rendered from a coarse overview of the true-colour 'visual' asset
+            'L2A': {'search': search_sentinel_2, 'download': download_sentinel_2_window,
+                    'render_preview': render_sentinel_2_preview},
+            'L1C': {'search': search_sentinel_2_l1c, 'download': download_sentinel_2_l1c_window,
+                    'render_preview': render_sentinel_2_preview},
         },
     },
     'sentinel-1': {
@@ -50,8 +56,18 @@ STAC_DATA_TYPES = {
         # from it than from RTC despite that, depending on the scene.
         'default_level': 'GRD',
         'levels': {
-            'GRD': {'search': search_sentinel_1_grd, 'download': download_sentinel_1_grd_window},
-            'RTC': {'search': search_sentinel_1, 'download': download_sentinel_1_window},
+            # GRD's quick-look 'thumbnail' is in raw acquisition geometry, not
+            # north-up, so it's warped with the scene's GCPs before being drawn.
+            # Only that asset is used: some (older) GRD items also have a
+            # server-rendered 'rendered_preview' that is already north-up, and
+            # warping that one again would mirror and misplace it.
+            'GRD': {'search': search_sentinel_1_grd, 'download': download_sentinel_1_grd_window,
+                    'preview_asset_keys': ['thumbnail'],
+                    'georeference_preview': georeference_sentinel_1_grd_preview},
+            # most RTC items have no preview asset at all, so the preview is
+            # rendered from the data's own overviews instead, styled like GRD's
+            'RTC': {'search': search_sentinel_1, 'download': download_sentinel_1_window,
+                    'render_preview': render_sentinel_1_rtc_preview},
         },
     },
 }
@@ -349,25 +365,39 @@ class StacSearchWindow:
         date, group_items = self.groups[selection[0]]
         self.clear_preview()
         self.preview_request_id += 1
-        Thread(target=self.fetch_previews, args=(group_items, self.preview_request_id), daemon=True).start()
+        level_config = self.type_config['levels'][self.level_var.get()]
+        asset_keys = level_config.get('preview_asset_keys', PREVIEW_ASSET_KEYS)
+        georeference = level_config.get('georeference_preview')
+        render = level_config.get('render_preview')
+        Thread(target=self.fetch_previews, args=(group_items, self.preview_request_id, asset_keys, georeference, render), daemon=True).start()
 
-    def fetch_previews(self, group_items, request_id):
+    def fetch_previews(self, group_items, request_id, asset_keys=PREVIEW_ASSET_KEYS, georeference=None, render=None):
         '''
         Fetches every scene's preview thumbnail in the selected date's group in
         parallel (a date can have many same-date scenes from adjacent tiles/orbits,
         and fetching them one at a time can take tens of seconds), adding each
         overlay to the map as soon as it arrives rather than waiting for all of them.
+        asset_keys: the item asset keys to try as preview, in order of preference.
+        georeference(item, pil_image) -> (bbox, pil_image), if given, turns a
+        thumbnail that isn't a north-up image of item.bbox into one.
+        render(item) -> (bbox, pil_image), if given, is used instead of any
+        preview asset, building the preview from the item's data directly.
         '''
         with ThreadPoolExecutor(max_workers=min(PREVIEW_FETCH_WORKERS, len(group_items))) as executor:
-            futures = [executor.submit(self.fetch_one_preview, item) for item in group_items]
+            futures = [executor.submit(self.fetch_one_preview, item, asset_keys, georeference, render) for item in group_items]
             for future in as_completed(futures):
                 result = future.result()
                 if result is not None:
                     bbox, pil_image = result
                     self.window.after(0, lambda bbox=bbox, pil_image=pil_image, request_id=request_id: self.add_preview_overlay(bbox, pil_image, request_id))
 
-    def fetch_one_preview(self, item):
-        preview_href = next((item.assets[key].href for key in PREVIEW_ASSET_KEYS if key in item.assets), None)
+    def fetch_one_preview(self, item, asset_keys=PREVIEW_ASSET_KEYS, georeference=None, render=None):
+        if render is not None:
+            try:
+                return render(item)
+            except Exception:
+                return None
+        preview_href = next((item.assets[key].href for key in asset_keys if key in item.assets), None)
         if preview_href is None:
             return None
         # earth-search (used for Sentinel-2 L1C) gives s3:// asset hrefs, which
@@ -378,7 +408,10 @@ class StacSearchWindow:
         try:
             with urllib.request.urlopen(preview_href) as response:
                 image_bytes = response.read()
-            return item.bbox, Image.open(io.BytesIO(image_bytes)).convert('RGBA')
+            pil_image = Image.open(io.BytesIO(image_bytes)).convert('RGBA')
+            if georeference is not None:
+                return georeference(item, pil_image)
+            return item.bbox, pil_image
         except Exception:
             return None
 

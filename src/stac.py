@@ -1,3 +1,4 @@
+import io
 import os
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -5,7 +6,8 @@ import numpy as np
 import rasterio as r
 from rasterio import shutil as rio_shutil
 from rasterio.vrt import WarpedVRT
-from rasterio.transform import from_origin
+from rasterio.transform import from_origin, array_bounds
+from affine import Affine
 from rasterio.warp import transform_bounds
 from rasterio import windows
 from rasterio.enums import Resampling
@@ -394,6 +396,197 @@ def calibrate_sentinel_1_grd_band(item, pol, transform, width, height):
                 return vrt2.read(1)
     finally:
         rio_shutil.delete(tmp_path2)
+
+PREVIEW_MAX_SIZE = 1024  # pixels, longest side of a georeferenced preview
+
+def georeference_sentinel_1_grd_preview(item, pil_image):
+    '''
+    A sentinel-1-grd item's quick-look thumbnail is a downsampled copy of the
+    measurement image in its raw acquisition geometry, not a north-up map:
+    ascending passes come out upside-down, descending ones mirrored, and either
+    way the swath is a rotated parallelogram rather than its axis-aligned bbox.
+    Stretching it over item.bbox therefore shows it flipped and misplaced.
+
+    This warps it onto a north-up EPSG:3857 grid (what the preview map draws in)
+    covering the scene, using the GCPs of the item's own VV measurement asset
+    (only its header is read) rescaled to the thumbnail's size. Returns
+    (bbox, RGBA image), with everything outside the swath transparent.
+    '''
+    with r.open(item.assets['vv'].href) as ds:
+        full_w, full_h = ds.width, ds.height
+        gcps, gcp_crs = ds.gcps
+
+    thumb_w, thumb_h = pil_image.size
+    scale_x, scale_y = thumb_w/full_w, thumb_h/full_h
+    thumb_gcps = [GroundControlPoint(row=g.row*scale_y, col=g.col*scale_x, x=g.x, y=g.y, z=g.z, id=g.id)
+                  for g in gcps]
+
+    # item.bbox can be smaller than the area the image actually covers (some
+    # items' footprint traces only the valid-data area, a few km inside the
+    # image edges), so using it alone as the destination grid would clip the
+    # swath's corners; cover the GCPs' full extent too. The thumbnail's black
+    # nodata border, which that extent also takes in, is made transparent.
+    bbox = (min(item.bbox[0], min(g.x for g in gcps)), min(item.bbox[1], min(g.y for g in gcps)),
+            max(item.bbox[2], max(g.x for g in gcps)), max(item.bbox[3], max(g.y for g in gcps)))
+
+    src = np.asarray(pil_image.convert('RGBA'), dtype=np.uint8).transpose(2, 0, 1).copy()
+    # the thumbnail has no alpha of its own: opaque except its zero-filled border
+    src[3] = np.where(src[:3].any(axis=0), 255, 0)
+    return _warp_preview(src, bbox, gcps=thumb_gcps, src_crs=gcp_crs)
+
+# Per-channel output ranges (2nd-98th percentile) of ESA's GRD quick-look
+# images, which colour dual-pol scenes as R=VV, G=VH, B=VH/VV amplitude.
+# RTC previews are stretched to the same ranges so both levels look alike.
+QUICK_LOOK_CHANNEL_RANGES = [(24, 130), (25, 208), (30, 88)]
+
+def render_sentinel_1_rtc_preview(item):
+    '''
+    sentinel-1-rtc items mostly carry no preview image at all (only some older
+    ones have a server-rendered one), so this builds one from the data itself:
+    reads the coarsest overview of the VV/VH COGs that is still at least
+    PREVIEW_MAX_SIZE pixels on its longest side (not the full scenes), colours
+    it like a GRD quick-look (R=VV, G=VH, B=VH/VV, as amplitudes) and warps it
+    onto the same north-up grid GRD previews use. Returns (bbox, RGBA image),
+    with nodata transparent.
+    '''
+    bands = {}
+    for name in ('vv', 'vh'):
+        data, src_transform, crs, nodata, data_bbox = _read_preview_overview(item.assets[name].href)
+        data = data[0].astype(np.float32)
+        valid = np.isfinite(data) & (data > 0)
+        if nodata is not None:
+            valid &= data != nodata
+        bands[name] = np.where(valid, data, np.nan)
+
+    h, w = bands['vv'].shape
+    amp_vv, amp_vh = np.sqrt(bands['vv']), np.sqrt(bands['vh'])
+    valid = np.isfinite(amp_vv) & np.isfinite(amp_vh)
+
+    src = np.zeros((4, h, w), dtype=np.uint8)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        channels = [amp_vv, amp_vh, amp_vh/amp_vv]
+    for c, channel in enumerate(channels):
+        values = channel[valid]
+        if values.size == 0:
+            continue
+        lo, hi = np.percentile(values, [2, 98])
+        out_lo, out_hi = QUICK_LOOK_CHANNEL_RANGES[c]
+        scaled = out_lo + (channel-lo)/max(hi-lo, 1e-12)*(out_hi-out_lo)
+        src[c] = np.where(valid, np.clip(np.nan_to_num(scaled), 1, 255), 0).astype(np.uint8)
+    src[3] = np.where(valid, 255, 0)
+
+    # cover the raster's full extent as well as item.bbox, as for GRD
+    return _warp_preview(src, _union_bbox(item.bbox, data_bbox), src_transform=src_transform, src_crs=crs)
+
+# JPEG2000 files can only be read remotely tile by tile; older L1C TCI.jp2
+# files use 256-pixel tiles (~1800 per file, minutes to read even at overview
+# resolution), recent ones 1024-pixel tiles (~2 s). Below this, don't try.
+MIN_REMOTE_JP2_BLOCK_SIZE = 1024
+
+def render_sentinel_2_preview(item):
+    '''
+    Planetary Computer's L2A items no longer reliably carry a 'rendered_preview',
+    nor earth-search's L1C items a 'thumbnail' (recent ones have neither), and
+    the fallback 'visual' asset is the full-resolution true-colour image (10980
+    pixels square: tens of seconds to fetch) in the tile's UTM grid, which is
+    misplaced if stretched over item.bbox. So this:
+    - uses the item's small 'thumbnail' (L1C's ~90 KB preview.jpg, which covers
+      the whole tile, north-up in its UTM grid) when there is one, placed with
+      the 'visual' asset's proj: metadata (no extra requests);
+    - otherwise, as for Sentinel-1 RTC, reads only a coarse overview of the
+      'visual' image (8-bit RGB already; a COG for L2A, a JPEG2000 for L1C) --
+      except for a small-tiled JPEG2000, which would take minutes, so it gets
+      no preview instead.
+    Either way the result is warped onto the same north-up grid the other
+    previews use. Returns (bbox, RGBA image) with nodata transparent, or None.
+    '''
+    # earth-search's L1C bucket is public but needs unsigned requests (see
+    # read_band_mosaic_unsigned); harmless for Planetary Computer's https hrefs
+    os.environ.setdefault('AWS_NO_SIGN_REQUEST', 'YES')
+    visual = item.assets['visual']
+
+    if 'thumbnail' in item.assets and 'proj:transform' in visual.extra_fields and 'proj:shape' in visual.extra_fields:
+        from PIL import Image
+        with urllib.request.urlopen(_https_href(item.assets['thumbnail'].href)) as response:
+            thumb = Image.open(io.BytesIO(response.read())).convert('RGB')
+        full_h, full_w = visual.extra_fields['proj:shape']
+        full_transform = Affine(*visual.extra_fields['proj:transform'][:6])
+        crs = visual.extra_fields.get('proj:code') or item.properties.get('proj:code') \
+            or f"EPSG:{visual.extra_fields.get('proj:epsg') or item.properties['proj:epsg']}"
+        src_transform = full_transform * Affine.scale(full_w/thumb.width, full_h/thumb.height)
+        rgb = np.asarray(thumb, dtype=np.uint8).transpose(2, 0, 1)
+        # preview.jpg fills no-data with white, which can't be told apart from
+        # (saturated) clouds by colour, so mask with the item's valid-data
+        # footprint polygon instead
+        from rasterio.features import geometry_mask
+        from rasterio.warp import transform_geom
+        footprint = transform_geom('EPSG:4326', crs, item.geometry)
+        inside = geometry_mask([footprint], out_shape=(thumb.height, thumb.width), transform=src_transform, invert=True)
+        src = np.concatenate([rgb, np.where(inside, 255, 0).astype(np.uint8)[None]])
+        data_bbox = transform_bounds(crs, 'EPSG:4326', *array_bounds(full_h, full_w, full_transform))
+        return _warp_preview(src, _union_bbox(item.bbox, data_bbox), src_transform=src_transform, src_crs=crs)
+
+    with r.open(visual.href) as ds:
+        if ds.driver.startswith('JP2') and min(ds.block_shapes[0]) < MIN_REMOTE_JP2_BLOCK_SIZE:
+            return None
+    data, src_transform, crs, nodata, data_bbox = _read_preview_overview(visual.href)
+    rgb = data[:3].astype(np.uint8)
+    # the TCI's nodata (outside the swath) is black, whether tagged (L2A) or not (L1C)
+    valid = rgb.any(axis=0)
+    if nodata is not None:
+        valid &= ~(data[:3]==nodata).all(axis=0)
+    src = np.concatenate([rgb, np.where(valid, 255, 0).astype(np.uint8)[None]])
+    return _warp_preview(src, _union_bbox(item.bbox, data_bbox), src_transform=src_transform, src_crs=crs)
+
+def _read_preview_overview(href):
+    '''
+    Reads all bands of the coarsest overview of a remote raster that is still
+    at least PREVIEW_MAX_SIZE pixels on its longest side (the full raster if it
+    has no overviews). Returns (data, transform, crs, nodata, bbox), with the
+    transform scaled to the overview's pixels and bbox the raster's full extent
+    in EPSG:4326.
+    '''
+    with r.open(href) as ds:
+        factors = ds.overviews(1)
+        # overview_level=i opens the overview decimated by factors[i]
+        usable = [i for i, f in enumerate(factors) if max(ds.width, ds.height)/f >= PREVIEW_MAX_SIZE]
+        level = usable[-1] if usable else None
+        full_w, full_h, full_transform, crs, nodata = ds.width, ds.height, ds.transform, ds.crs, ds.nodata
+        bbox = transform_bounds(crs, 'EPSG:4326', *ds.bounds)
+    with r.open(href, **({} if level is None else {'overview_level': level})) as ovr:
+        data = ovr.read()
+    h, w = data.shape[1:]
+    return data, full_transform * full_transform.scale(full_w/w, full_h/h), crs, nodata, bbox
+
+def _https_href(href):
+    '''earth-search gives s3:// hrefs, which urllib can't fetch; roda.sentinel-hub.com
+    is a public https mirror of the same Sinergise buckets, keyed the same way.'''
+    return 'https://roda.sentinel-hub.com/' + href[len('s3://'):] if href.startswith('s3://') else href
+
+def _union_bbox(a, b):
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+def _warp_preview(src_rgba, bbox, **src_georeferencing):
+    '''
+    Warps a (4, h, w) uint8 RGBA array, georeferenced by src_georeferencing
+    (rasterio.warp.reproject's gcps= or src_transform=, plus src_crs=), onto a
+    north-up EPSG:3857 grid (what the preview map draws in) covering bbox
+    (EPSG:4326), at most PREVIEW_MAX_SIZE pixels on its longest side. Anything
+    outside the source stays fully transparent. Returns (bbox, PIL RGBA image).
+    '''
+    from rasterio.warp import reproject
+    from PIL import Image
+
+    min_x, min_y, max_x, max_y = transform_bounds('EPSG:4326', MOSAIC_CRS, *bbox)
+    resolution = max(max_x-min_x, max_y-min_y)/PREVIEW_MAX_SIZE
+    dst_w = max(1, round((max_x-min_x)/resolution))
+    dst_h = max(1, round((max_y-min_y)/resolution))
+    dst_transform = from_origin(min_x, max_y, resolution, resolution)
+
+    dst = np.zeros((4, dst_h, dst_w), dtype=np.uint8)
+    reproject(src_rgba, dst, dst_transform=dst_transform, dst_crs=MOSAIC_CRS,
+              resampling=Resampling.bilinear, **src_georeferencing)
+    return bbox, Image.fromarray(dst.transpose(1, 2, 0), 'RGBA')
 
 def download_sentinel_1_grd_window(items, bbox, output_path, progress_callback=None):
     '''
